@@ -4,6 +4,7 @@ import { getMissionSizes } from './games/avalon/engine.js';
 
 const app = document.querySelector('#app');
 const LAN_SESSION_KEY = 'moyu-lan-session-v1';
+const ROLE_NAMES = Object.freeze({ merlin: '梅林', loyal: '忠臣', assassin: '刺客', minion: '爪牙' });
 const state = { screen: 'home', players: [], game: null, adapter: null, selectedTeam: new Set(), showingRole: false, confirmingExit: false, error: '', lan: null, lanForm: 'create', lanName: '' };
 let commandCounter = 0;
 
@@ -29,7 +30,7 @@ function ownRole() {
 function safePublicGame(game) {
   if (!game) return null;
   const { roles, ...publicGame } = game;
-  return publicGame;
+  return game.phase === 'complete' ? { ...publicGame, roles } : publicGame;
 }
 
 function phaseName(phase) {
@@ -93,7 +94,7 @@ function lanStatusMarkup() {
   const hostLabel = state.lan?.connectionStatus === 'unreachable' || state.lan?.connectionStatus === 'paused'
     ? '房主服务不可达'
     : host?.online ? '房主设备在线' : '房主设备未连接';
-  return '<div class="lan-status"><span class="status-pill status-pill--playable">服务：' + escapeHtml(lanConnectionLabel()) + '</span><span class="status-pill ' + (host?.online ? 'status-pill--playable' : 'status-pill--needs-rules') + '">' + hostLabel + '</span><span class="lan-status__address">服务地址 <strong>' + escapeHtml(network.origin) + '</strong> · 端口 <strong>' + escapeHtml(network.port) + '</strong></span></div>';
+  return '<div class="lan-status"><span class="status-pill status-pill--playable">服务：' + escapeHtml(lanConnectionLabel()) + '</span><span class="status-pill ' + (host?.online ? 'status-pill--playable' : 'status-pill--needs-rules') + '">' + hostLabel + '</span><span class="lan-status__address">服务地址 <strong>' + escapeHtml(network.origin) + '</strong> · 端口 <strong>' + escapeHtml(network.port) + '</strong></span></div>' + lanSessionNotice();
 }
 
 function renderLanForm() {
@@ -107,7 +108,9 @@ function renderLanForm() {
 }
 
 function renderLanClosed() {
-  app.innerHTML = '<main class="play-shell"><header class="play-header"><span class="brand brand--plain"><span class="brand__mark" aria-hidden="true">闲</span><span class="brand__word">摸鱼游戏<small>阿瓦隆 · 局域网</small></span></span></header><section class="lan-closed"><span class="eyebrow">ROOM CLOSED</span><h1>这个房间已<span>关闭</span></h1><p>房间已由房主关闭，或已过期。请返回首页重新创建或加入房间。</p><button class="primary-button primary-button--center" type="button" data-action="dismiss-closed">返回首页</button></section></main>';
+  const heading = state.error ? '本次连接已<span>结束</span>' : '这个房间已<span>关闭</span>';
+  const description = state.error || '房间已由房主关闭，或已过期。请返回首页重新创建或加入房间。';
+  app.innerHTML = '<main class="play-shell"><header class="play-header"><span class="brand brand--plain"><span class="brand__mark" aria-hidden="true">闲</span><span class="brand__word">摸鱼游戏<small>阿瓦隆 · 局域网</small></span></span></header><section class="lan-closed"><span class="eyebrow">ROOM CLOSED</span><h1>' + heading + '</h1><p>' + escapeHtml(description) + '</p><button class="primary-button primary-button--center" type="button" data-action="dismiss-closed">返回首页</button></section></main>';
 }
 
 function renderLanLobby() {
@@ -127,14 +130,19 @@ function renderLanLobby() {
 }
 
 function saveLanSession() {
-  if (!state.lan?.capability || !globalThis.sessionStorage) return;
-  sessionStorage.setItem(LAN_SESSION_KEY, JSON.stringify({
-    roomId: state.lan.roomId,
-    roomCode: state.lan.roomCode,
-    playerId: state.lan.playerId,
-    capability: state.lan.capability,
-    isHost: state.lan.isHost,
-  }));
+  if (!state.lan?.capability) return;
+  try {
+    globalThis.sessionStorage.setItem(LAN_SESSION_KEY, JSON.stringify({
+      roomId: state.lan.roomId,
+      roomCode: state.lan.roomCode,
+      playerId: state.lan.playerId,
+      capability: state.lan.capability,
+      isHost: state.lan.isHost,
+    }));
+    state.lan.sessionSaved = true;
+  } catch {
+    state.lan.sessionSaved = false;
+  }
 }
 
 function clearLanSession() {
@@ -142,17 +150,36 @@ function clearLanSession() {
   state.lan = null;
   if (lan?.reconnectTimer) clearTimeout(lan.reconnectTimer);
   lan?.socket?.close();
-  if (globalThis.sessionStorage) sessionStorage.removeItem(LAN_SESSION_KEY);
+  try { globalThis.sessionStorage?.removeItem(LAN_SESSION_KEY); } catch {}
+  state.showingRole = false;
+  state.confirmingExit = false;
+  state.selectedTeam = new Set();
+}
+
+function finishLanSession(message = '') {
+  clearLanSession();
+  state.screen = 'lan-closed';
+  state.error = message;
+  render();
+}
+
+function lanSessionNotice() {
+  return state.lan?.sessionSaved === false
+    ? '<p class="fine-print" role="status">浏览器未允许保存会话。本页可以继续游玩，刷新后需要重新加入。</p>'
+    : '';
 }
 
 function startLanSession(response, capability, isHost) {
-  state.lan?.socket?.close();
   if (!response.playerId || !response.roomId || !capability) {
     state.error = '服务端没有返回完整的房间会话信息。';
     state.screen = 'lan-form';
     renderLanForm();
     return;
   }
+  clearLanSession();
+  state.game = null;
+  state.adapter = null;
+  state.players = [];
   state.lan = {
     roomId: response.roomId,
     roomCode: response.roomCode ?? response.snapshot?.roomCode,
@@ -170,13 +197,7 @@ function startLanSession(response, capability, isHost) {
     pending: new Map(),
     reconnecting: false,
   };
-  if (!state.lan.playerId) {
-    state.error = '服务端没有返回本玩家席位，无法进入房间。';
-    state.screen = 'lan-form';
-    renderLanForm();
-    return;
-  }
-  state.screen = 'lan-lobby';
+  state.screen = response.snapshot?.game ? 'play' : 'lan-lobby';
   state.error = '';
   saveLanSession();
   connectLanSocket();
@@ -241,7 +262,7 @@ function handleLanMessage(message) {
     return;
   }
   if (message.type === 'snapshot') {
-    if (message.publicState?.roomId !== lan.roomId) return;
+    if (message.publicState?.roomId !== lan.roomId || !Number.isInteger(message.seq) || message.seq < lan.seq) return;
     lan.seq = message.seq;
     lan.room = message.publicState;
     lan.publicGame = safePublicGame(message.publicState.game);
@@ -249,10 +270,15 @@ function handleLanMessage(message) {
     if (message.privateProjection?.playerId === lan.playerId) {
       lan.privateProjection = message.privateProjection;
     }
+    lan.projectionSeq = message.seq;
+    state.showingRole = false;
     if (message.publicState.status === 'tombstone') {
-      state.screen = 'lan-closed';
+      finishLanSession();
+      return;
     } else if (message.publicState.status === 'active' || message.publicState.status === 'complete') {
       state.screen = 'play';
+    } else {
+      state.screen = 'lan-lobby';
     }
     state.error = '';
     render();
@@ -270,7 +296,8 @@ function handleLanMessage(message) {
     lan.publicGame = safePublicGame(message.publicState?.game);
     if (lan.publicGame?.phase !== 'reveal' || lan.publicGame?.currentPlayerId !== lan.playerId) state.showingRole = false;
     if (message.publicState?.status === 'tombstone') {
-      state.screen = 'lan-closed';
+      finishLanSession();
+      return;
     } else if (message.publicState?.status === 'active' || message.publicState?.status === 'complete') {
       state.screen = 'play';
     }
@@ -298,6 +325,10 @@ function handleLanMessage(message) {
     return;
   }
   if (message.type === 'error') {
+    if (['auth_invalid', 'auth_required', 'capability_expired', 'session_expired'].includes(message.code)) {
+      finishLanSession('当前会话已失效或过期，请返回首页重新加入房间。');
+      return;
+    }
     if (message.snapshot?.publicState) {
       lan.seq = message.snapshot.seq;
       lan.room = message.snapshot.publicState;
@@ -315,15 +346,16 @@ function handleLanMessage(message) {
   }
   if (message.type === 'kicked') {
     if (message.reason === 'room_closed') {
-      clearLanSession();
-      state.screen = 'lan-closed';
+      finishLanSession();
     } else {
-      const reason = message.reason === 'kicked' ? '房主已将你移出房间。' : '你已退出房间。';
-      clearLanSession();
-      state.screen = 'home';
-      state.error = reason;
+      const reasons = {
+        kicked: '房主已将你移出房间，请返回首页加入其他房间。',
+        capability_expired: '当前会话已过期，请返回首页重新加入房间。',
+        session_expired: '当前会话已过期，请返回首页重新加入房间。',
+        left_room: '你已退出房间。',
+      };
+      finishLanSession(reasons[message.reason] ?? '当前会话已结束，请返回首页重新加入房间。');
     }
-    render();
     return;
   }
   if (message.type === 'room_paused') {
@@ -333,11 +365,6 @@ function handleLanMessage(message) {
     return;
   }
   if (message.type === 'pong') return;
-}
-
-function dismissLanStatus() {
-  state.error = '';
-  render();
 }
 
 function connectLanSocket() {
@@ -355,20 +382,26 @@ function connectLanSocket() {
   }
   lan.socket = socket;
   socket.addEventListener('open', () => {
-    if (state.lan !== lan) return;
+    if (state.lan !== lan || lan.socket !== socket) return;
     socket.send(JSON.stringify({ type: 'hello', protocolVersion: 1, sessionCapability: lan.capability, roomId: lan.roomId, lastSeq: lan.seq }));
   });
   socket.addEventListener('message', (event) => {
-    if (state.lan !== lan) return;
+    if (state.lan !== lan || lan.socket !== socket) return;
     try { handleLanMessage(JSON.parse(event.data)); } catch { setLanMessage('收到无法识别的服务器消息。'); }
   });
-  socket.addEventListener('close', () => {
-    if (state.lan !== lan) return;
+  socket.addEventListener('close', (event) => {
+    if (state.lan !== lan || lan.socket !== socket) return;
     if (state.screen === 'lan-closed') return;
+    if (event.code === 1008 || event.code === 4001) {
+      finishLanSession(event.code === 4001
+        ? '该席位已在另一个页面连接。请在当前连接页面继续游玩。'
+        : '当前会话已失效或过期，请返回首页重新加入房间。');
+      return;
+    }
     scheduleLanReconnect();
   });
   socket.addEventListener('error', () => {
-    if (state.lan === lan) lan.connectionStatus = 'unreachable';
+    if (state.lan === lan && lan.socket === socket) lan.connectionStatus = 'unreachable';
   });
   render();
 }
@@ -389,9 +422,8 @@ function scheduleLanReconnect() {
 }
 
 async function restoreLanSession() {
-  if (!globalThis.sessionStorage) return;
   let saved;
-  try { saved = JSON.parse(sessionStorage.getItem(LAN_SESSION_KEY) ?? 'null'); } catch { return; }
+  try { saved = JSON.parse(globalThis.sessionStorage?.getItem(LAN_SESSION_KEY) ?? 'null'); } catch { return; }
   if (!saved?.capability || !saved?.roomId || !saved?.playerId) return;
   state.lanName = '';
   state.lan = {
@@ -399,26 +431,32 @@ async function restoreLanSession() {
     capability: saved.capability, isHost: saved.isHost, seq: 0,
     room: null, publicGame: null, privateProjection: null,
     connectionStatus: 'connecting', reconnectDelay: 500, reconnectTimer: null,
-    socket: null, pending: new Map(), reconnecting: false,
+    socket: null, pending: new Map(), reconnecting: false, sessionSaved: true,
   };
+  const lan = state.lan;
   state.screen = 'lan-lobby';
   try {
     const response = await fetch('/api/rooms/' + encodeURIComponent(saved.roomId));
+    if (state.lan !== lan) return;
     if (response.status === 404) {
-      clearLanSession();
-      state.screen = 'lan-closed';
-      render();
+      finishLanSession();
       return;
     }
     if (response.ok) {
-      state.lan.room = await response.json();
-      state.lan.seq = state.lan.room.seq;
-      state.lan.publicGame = safePublicGame(state.lan.room.game);
-      if (state.lan.room.status === 'tombstone') state.screen = 'lan-closed';
-      else if (state.lan.room.status === 'active' || state.lan.room.status === 'complete') state.screen = 'play';
+      const room = await response.json();
+      if (state.lan !== lan) return;
+      lan.room = room;
+      lan.seq = room.seq;
+      lan.publicGame = safePublicGame(room.game);
+      if (room.status === 'tombstone') {
+        finishLanSession();
+        return;
+      }
+      if (room.status === 'active' || room.status === 'complete') state.screen = 'play';
     }
   } catch {
-    state.lan.connectionStatus = 'unreachable';
+    if (state.lan !== lan) return;
+    lan.connectionStatus = 'unreachable';
   }
   render();
   if (state.screen !== 'lan-closed') connectLanSocket();
@@ -493,8 +531,9 @@ function renderTeamSelection() {
   const view = publicGameState();
   const required = state.lan ? getMissionSizes(view.players.length)[view.quest - 1] : state.adapter.getMissionSizes(state.game.playerIds.length)[state.game.quest - 1];
   const selectedNames = [...state.selectedTeam].map((id) => '<span>' + escapeHtml(playerName(id)) + '</span>').join('') || '<span class="selected-strip__empty">还没选人</span>';
-  const candidates = view.players.map((player, index) => '<button type="button" class="candidate ' + (state.selectedTeam.has(player.id) ? 'candidate--selected' : '') + '" data-action="toggle-player" data-player-id="' + escapeHtml(player.id) + '" aria-pressed="' + state.selectedTeam.has(player.id) + '"><span>' + String(index + 1).padStart(2, '0') + '</span><strong>' + escapeHtml(player.name) + '</strong><i>' + (state.selectedTeam.has(player.id) ? '✓' : '+') + '</i></button>').join('');
   const isMyTurn = !state.lan || view.currentPlayerId === state.lan.playerId;
+  const canAct = isMyTurn && (!state.lan || state.lan.connectionStatus === 'connected');
+  const candidates = view.players.map((player, index) => '<button type="button" class="candidate ' + (state.selectedTeam.has(player.id) ? 'candidate--selected' : '') + '" data-action="toggle-player" data-player-id="' + escapeHtml(player.id) + '" aria-pressed="' + state.selectedTeam.has(player.id) + '" ' + (!canAct ? 'disabled' : '') + '><span>' + String(index + 1).padStart(2, '0') + '</span><strong>' + escapeHtml(player.name) + '</strong><i>' + (state.selectedTeam.has(player.id) ? '✓' : '+') + '</i></button>').join('');
   const content = '<div class="turn-banner"><span class="turn-banner__icon">♙</span><div><small>' + (isMyTurn ? '轮到你提队' : '轮到队长提队') + '</small><strong>' + escapeHtml(playerName(view.currentPlayerId)) + '</strong></div><span class="turn-banner__count">' + required + ' 人<br>出任务</span></div><div class="selection-tools"><p>点选 ' + required + ' 位队员，队长可以选自己。</p><span>' + state.selectedTeam.size + ' / ' + required + ' 已选</span></div><div class="candidate-grid">' + candidates + '</div><div class="selected-strip">本轮队伍 <div>' + selectedNames + '</div></div><p class="form-error" role="alert">' + escapeHtml(state.error) + '</p><button class="primary-button" type="button" data-action="propose-team" ' + (state.selectedTeam.size === required && isMyTurn && (!state.lan || state.lan.connectionStatus === 'connected') ? '' : 'disabled') + '>交给大家表决 <span aria-hidden="true">↗</span></button>';
   renderTable('组一支队，<em>一起出发。</em>', content);
 }
@@ -535,8 +574,11 @@ function renderComplete() {
   const view = publicGameState();
   const good = view.winner === 'good';
   const winner = good ? '亚瑟阵营' : '莫德雷德阵营';
-  const recap = view.players.map((player, index) => '<div class="recap-row"><span>' + String(index + 1).padStart(2, '0') + '</span><strong>' + escapeHtml(player.name) + '</strong><span class="recap-role ' + (['merlin', 'loyal'].includes(view.roles?.[player.id]) ? 'recap-role--good' : 'recap-role--evil') + '">' + escapeHtml(view.roles?.[player.id] ? (state.lan ? (state.lan.playerId === player.id ? ownRole()?.name ?? '你的身份' : '身份已揭晓') : state.adapter.getPlayerState(state.game, player.id).name) : '身份揭晓') + '</span></div>').join('');
-  const ending = view.assassinTarget ? '刺客选择了 ' + escapeHtml(playerName(view.assassinTarget)) + '。' : '五次队伍提案全部遭到否决。';
+  const recap = view.players.map((player, index) => '<div class="recap-row"><span>' + String(index + 1).padStart(2, '0') + '</span><strong>' + escapeHtml(player.name) + '</strong><span class="recap-role ' + (['merlin', 'loyal'].includes(view.roles?.[player.id]) ? 'recap-role--good' : 'recap-role--evil') + '">' + escapeHtml(ROLE_NAMES[view.roles?.[player.id]] ?? '身份待同步') + '</span></div>').join('');
+  const ending = view.assassinTarget ? '刺客选择了 ' + escapeHtml(playerName(view.assassinTarget)) + '。'
+    : view.consecutiveRejections === 5 ? '五次队伍提案全部遭到否决。'
+    : view.questResults.filter((result) => !result.success).length === 3 ? '三次任务失败，莫德雷德阵营获胜。'
+    : '刺杀阶段结束，亚瑟阵营获胜。';
   const content = '<div class="result-card ' + (good ? 'result-card--good' : 'result-card--evil') + '"><span class="result-card__symbol">' + (good ? '✧' : '☾') + '</span><span class="eyebrow">THE GAME IS OVER</span><h2>' + winner + '<br><em>赢得本局。</em></h2><p>' + ending + '</p></div><div class="role-recap"><span class="eyebrow">身份揭晓</span>' + recap + '</div><button class="primary-button" type="button" data-action="new-game">再开一局 <span aria-hidden="true">↗</span></button>';
   renderTable('终于揭晓，<em>是你们赢了。</em>', content);
 }
@@ -594,6 +636,7 @@ function runAction(action) {
         document.querySelector('#library')?.scrollIntoView({ behavior: 'smooth' });
         return;
       case 'toggle-player':
+        if (state.lan && (state.lan.publicGame?.phase !== 'team-selection' || state.lan.publicGame.currentPlayerId !== state.lan.playerId || state.lan.connectionStatus !== 'connected')) return;
         if (state.selectedTeam.has(action.playerId)) state.selectedTeam.delete(action.playerId);
         else state.selectedTeam.add(action.playerId);
         break;

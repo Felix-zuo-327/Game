@@ -1,12 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
 import WebSocket from 'ws';
 import { createLanServer } from '../server/lan-server.js';
 import { PROTOCOL_VERSION, parseMessage, serializeMessage, isHelloMessage, isCommandMessage } from '../server/protocol.js';
+import { getMissionSizes } from '../src/games/avalon/engine.js';
+
+const execFileAsync = promisify(execFile);
 
 async function temporaryDirectory() {
   return mkdtemp(path.join(os.tmpdir(), 'moyu-lan-test-'));
@@ -131,6 +135,7 @@ test('wire protocol validates message shape and size', { timeout: 5000 }, () => 
 test('server entry serves static pages and REST on the same LAN port', { timeout: 10000 }, async (context) => {
   const dataDir = await temporaryDirectory();
   context.after(() => rm(dataDir, { recursive: true, force: true }));
+  await execFileAsync(process.execPath, ['scripts/build.mjs']);
   const child = spawn(process.execPath, ['server/index.js', '--host', '127.0.0.1', '--port', '0', '--data-dir', dataDir], {
     cwd: path.resolve('.'),
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -139,12 +144,125 @@ test('server entry serves static pages and REST on the same LAN port', { timeout
   const baseUrl = await waitForLanProcess(child);
   const page = await fetch(baseUrl + '/');
   assert.equal(page.status, 200);
-  assert.match(await page.text(), /摸鱼游戏/u);
+  assert.match(await page.text(), /Moyu Game Club/u);
   const created = await requestJson(baseUrl, '/api/rooms', {
     method: 'POST', body: { gameId: 'avalon', playerCount: 5, displayName: 'Host' },
   });
   assert.equal(created.response.status, 201);
   assert.equal(new URL(baseUrl).port, new URL(page.url).port);
+});
+
+test('default data directory starts without an explicit data-dir option', { timeout: 5000 }, async (context) => {
+  const homeDirectory = await temporaryDirectory();
+  context.after(() => rm(homeDirectory, { recursive: true, force: true }));
+  const script = "import { createLanServer } from './server/lan-server.js'; const service = await createLanServer({host:'127.0.0.1',port:0}); await service.listen(); await service.close();";
+  await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, USERPROFILE: homeDirectory, HOME: homeDirectory },
+  });
+});
+
+async function activeGame(context) {
+  const dataDir = await temporaryDirectory();
+  const { service, baseUrl, wsUrl } = await startService(dataDir);
+  const clients = [];
+  context.after(async () => {
+    for (const client of clients) client.socket.terminate();
+    await service.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+  const created = await requestJson(baseUrl, '/api/rooms', {
+    method: 'POST', body: { gameId: 'avalon', playerCount: 5, displayName: 'Host' },
+  });
+  const players = [created.body];
+  for (let index = 1; index < 5; index += 1) {
+    const joined = await requestJson(baseUrl, '/api/rooms/join', {
+      method: 'POST', body: { roomCode: created.body.roomCode, displayName: 'Player ' + index },
+    });
+    players.push(joined.body);
+  }
+  for (const player of players) {
+    const client = createClient(wsUrl, player.capability);
+    clients.push(client);
+    await client.ready;
+  }
+  const room = service.store.rooms.get(created.body.roomId);
+  let commandNumber = 0;
+  const command = async (playerId, action, payload = {}) => {
+    const client = clients[players.findIndex((player) => player.playerId === playerId)];
+    const response = await sendCommand(client, room.data.roomId, 'full-' + (++commandNumber), action, payload, room.data.seq);
+    assert.equal(response.type, 'ack', JSON.stringify(response));
+    return response;
+  };
+  for (const player of players) await command(player.playerId, 'room.ready', { ready: true });
+  await command(players[0].playerId, 'room.start');
+  while (room.data.game.phase === 'reveal') {
+    await command(room.data.game.playerIds[room.data.game.revealIndex], 'game.acknowledgeRole');
+  }
+  const act = (action, payload) => {
+    const game = room.data.game;
+    const actorId = action === 'game.proposeTeam' ? game.playerIds[game.leaderIndex]
+      : action === 'game.castTeamVote' ? game.playerIds[Object.keys(game.teamVotes).length]
+      : action === 'game.castMissionVote' ? game.team.find((id) => !(id in game.missionVotes))
+      : Object.entries(game.roles).find(([, role]) => role === 'assassin')[0];
+    return command(actorId, action, payload);
+  };
+  return { room, act, command, clients, players, service, wsUrl };
+}
+
+async function playMission(session, succeeds) {
+  const game = session.room.data.game;
+  const size = getMissionSizes(game.playerIds.length)[game.quest - 1];
+  const evilId = game.playerIds.find((id) => ['assassin', 'minion'].includes(game.roles[id]));
+  const team = succeeds ? game.playerIds.slice(0, size) : [evilId, ...game.playerIds.filter((id) => id !== evilId)].slice(0, size);
+  await session.act('game.proposeTeam', { teamPlayerIds: team });
+  while (session.room.data.game.phase === 'team-vote') await session.act('game.castTeamVote', { approved: true });
+  while (session.room.data.game.phase === 'mission') {
+    const current = session.room.data.game;
+    const actorId = current.team.find((id) => !(id in current.missionVotes));
+    await session.act('game.castMissionVote', { succeeds: succeeds || !['assassin', 'minion'].includes(current.roles[actorId]) });
+  }
+}
+
+test('LAN completes three successful missions and assassination', { timeout: 10000 }, async (context) => {
+  const session = await activeGame(context);
+  for (let index = 0; index < 3; index += 1) await playMission(session, true);
+  assert.equal(session.room.data.game.phase, 'assassination');
+  const targetId = Object.entries(session.room.data.game.roles).find(([, role]) => role === 'merlin')[0];
+  await session.act('game.assassinate', { targetId });
+  assert.equal(session.room.data.status, 'complete');
+  assert.equal(session.room.data.game.winner, 'evil');
+  assert.ok(session.room.data.completedAt);
+});
+
+test('LAN synchronizes five rejected teams to the complete room state', { timeout: 10000 }, async (context) => {
+  const session = await activeGame(context);
+  for (let proposal = 0; proposal < 5; proposal += 1) {
+    await session.act('game.proposeTeam', { teamPlayerIds: session.room.data.game.playerIds.slice(0, 2) });
+    while (session.room.data.game.phase === 'team-vote') await session.act('game.castTeamVote', { approved: false });
+  }
+  assert.equal(session.room.data.game.phase, 'complete');
+  assert.equal(session.room.data.status, 'complete');
+  assert.ok(session.room.data.completedAt);
+});
+
+test('LAN synchronizes three failed missions to the complete room state', { timeout: 10000 }, async (context) => {
+  const session = await activeGame(context);
+  for (let index = 0; index < 3; index += 1) await playMission(session, false);
+  assert.equal(session.room.data.game.phase, 'complete');
+  assert.equal(session.room.data.status, 'complete');
+  assert.ok(session.room.data.completedAt);
+});
+
+test('WebSocket commands recheck the current capability after committed state replacement', { timeout: 10000 }, async (context) => {
+  const session = await activeGame(context);
+  const playerId = session.players[0].playerId;
+  const player = session.room.data.players.find((entry) => entry.id === playerId);
+  player.capabilityRevoked = true;
+  const seq = session.room.data.seq;
+  const result = await sendCommand(session.clients[0], session.room.data.roomId, 'revoked-player', 'events.since', { lastSeq: seq }, seq);
+  assert.equal(result.type, 'error');
+  assert.equal(result.code, 'auth_invalid');
+  assert.equal(session.room.data.seq, seq);
 });
 
 test('queued REST close rechecks authorization before committing a later leave', { timeout: 10000 }, async (context) => {
@@ -176,6 +294,42 @@ test('queued REST close rechecks authorization before committing a later leave',
   const actions = room.events.map((event) => event.action);
   assert.equal(actions.includes('room.leave'), false);
   assert.equal(actions.includes('room.kick'), false);
+});
+
+test('runtime grace expiry releases an unconnected lobby seat', { timeout: 5000 }, async (context) => {
+  const dataDir = await temporaryDirectory();
+  context.after(() => rm(dataDir, { recursive: true, force: true }));
+  const { service, baseUrl } = await startService(dataDir, { disconnectGraceMs: 30, cleanupIntervalMs: 100 });
+  context.after(() => closeService(service));
+  const created = await requestJson(baseUrl, '/api/rooms', {
+    method: 'POST', body: { gameId: 'avalon', playerCount: 5, displayName: 'Host' },
+  });
+  const joined = await requestJson(baseUrl, '/api/rooms/join', {
+    method: 'POST', body: { roomCode: created.body.roomCode, displayName: 'Player 2' },
+  });
+  const room = service.store.rooms.get(created.body.roomId);
+  await waitUntil(() => room.data.players.find((player) => player.id === joined.body.playerId).removed);
+  assert.equal(room.data.players.find((player) => player.id === joined.body.playerId).capabilityRevoked, true);
+  assert.equal(room.events.at(-1).action, 'player_grace_expired');
+});
+
+test('runtime room TTL tombstones and closes active player sockets', { timeout: 5000 }, async (context) => {
+  const dataDir = await temporaryDirectory();
+  context.after(() => rm(dataDir, { recursive: true, force: true }));
+  const { service, baseUrl, wsUrl } = await startService(dataDir, { lobbyTtlMs: 40, cleanupIntervalMs: 30 });
+  context.after(() => closeService(service));
+  const created = await requestJson(baseUrl, '/api/rooms', {
+    method: 'POST', body: { gameId: 'avalon', playerCount: 5, displayName: 'Host' },
+  });
+  const client = createClient(wsUrl, created.body.capability);
+  await client.ready;
+  const room = service.store.rooms.get(created.body.roomId);
+  room.data.createdAt = new Date(Date.now() - 100).toISOString();
+  await waitUntil(() => room.data.status === 'tombstone');
+  const tombstoneEvent = room.events.find((event) => event.action === 'room_tombstone');
+  assert.ok(tombstoneEvent);
+  await client.waitFor((message) => message.type === 'kicked' && message.reason === 'session_expired');
+  assert.equal(tombstoneEvent.stateAfter.tombstoneAt, room.data.tombstoneAt);
 });
 
 test('five-player room runs readiness, start, private roles, voting and reconnect', { timeout: 10000 }, async (context) => {

@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
 import { mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { networkInterfaces } from 'node:os';
+import { homedir, networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { avalonGameAdapter } from '../src/games/avalon/engine.js';
@@ -168,19 +168,21 @@ function parseJsonBody(request) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let exceeded = false;
     request.on('data', (chunk) => {
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
-        if (chunks.length !== -1) {
-          chunks.length = -1;
+        if (!exceeded) {
+          exceeded = true;
           reject(error(413, 'body_too_large'));
         }
         return;
       }
-      if (chunks.length === -1) return;
+      if (exceeded) return;
       chunks.push(chunk);
     });
     request.on('end', () => {
+      if (exceeded) return;
       if (size === 0) return resolve({});
       try {
         const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -213,6 +215,7 @@ function roomSnapshot(room) {
 
 function toEventRecord(room, draft, action, actorId, commandId, result = {}) {
   const occurredAt = new Date().toISOString();
+  if (draft.status === 'active' && draft.game?.phase === 'complete') draft.status = 'complete';
   const phaseChanged = draft.status === 'active' && (room.data.status !== 'active' ||
     room.data.game?.phase !== draft.game?.phase || room.data.game?.quest !== draft.game?.quest);
   draft.seq += 1;
@@ -227,6 +230,7 @@ function toEventRecord(room, draft, action, actorId, commandId, result = {}) {
   if (draft.status === 'complete' && !draft.completedAt) {
     draft.completedAt = occurredAt;
   }
+  if (draft.status !== 'active') draft.phaseDeadlineAt = null;
   const publicEvent = {
     type: 'event', seq: draft.seq, stateVersion: draft.stateVersion, roomId: draft.roomId,
     action, actorId: actorId ?? null, publicState: { ...publicRoom({ data: draft }) },
@@ -237,6 +241,7 @@ function toEventRecord(room, draft, action, actorId, commandId, result = {}) {
     publicState: draft.game ? avalonGameAdapter.getPublicState(draft.game) : null,
   }]));
   return {
+    ...result,
     roomId: draft.roomId, seq: draft.seq, stateVersion: draft.stateVersion, action, actorId: actorId ?? null, commandId: commandId ?? null,
     publicEvent, privateProjections: projections, actorAck: commandId ? { commandId, ok: true, result: { seq: draft.seq, stateVersion: draft.stateVersion, ...result } } : null,
     stateAfter: serializableRoom(draft), committedAt: new Date().toISOString(),
@@ -338,7 +343,7 @@ class RoomStore {
     try {
       snapshotData = JSON.parse(await readFile(path.join(directory, 'snapshot.json'), 'utf8')).data;
       if (!snapshotData || snapshotData.roomId !== roomId || !Number.isInteger(snapshotData.seq) || !Number.isInteger(snapshotData.stateVersion)) throw new Error('invalid snapshot');
-    } catch {}
+    } catch { snapshotData = null; }
     let text = '';
     try { text = await readFile(logPath, 'utf8'); } catch {
       if (!snapshotData) return;
@@ -450,7 +455,10 @@ class RoomStore {
           const shutdown = last.action === 'server_shutdown' ? last : room.events.find((event) => event.seq === last.shutdownSeq);
           if (last.action === 'server_shutdown') {
             const startedData = serializableRoom(room.data);
-            const started = toEventRecord(room, startedData, 'recovery_started', null, null, { shutdownSeq: shutdown?.seq ?? null, recoveryAt: new Date().toISOString() });
+            const recoveryAt = new Date().toISOString();
+            const started = toEventRecord(room, startedData, 'recovery_started', null, null, {
+              shutdownSeq: shutdown?.seq ?? null, recoveryAt, remainingMs: shutdown?.remainingMs ?? null,
+            });
             await this.append(room, started);
             room.data = startedData;
           }
@@ -458,8 +466,9 @@ class RoomStore {
           if (currentLast?.action === 'recovery_started') {
             const shutdownRecord = room.events.find((event) => event.seq === currentLast.shutdownSeq);
             const markerData = serializableRoom(room.data);
-            if (shutdownRecord?.remainingMs !== undefined && shutdownRecord.remainingMs !== null) {
-              markerData.phaseDeadlineAt = new Date(Date.now() + shutdownRecord.remainingMs).toISOString();
+            const remainingMs = currentLast.remainingMs ?? shutdownRecord?.remainingMs;
+            if (remainingMs !== undefined && remainingMs !== null && currentLast.recoveryAt) {
+              markerData.phaseDeadlineAt = new Date(Date.parse(currentLast.recoveryAt) + remainingMs).toISOString();
             }
             const complete = toEventRecord(room, markerData, 'recovery_complete', null, null, {
               shutdownSeq: shutdownRecord?.seq ?? null, recoveredAt: new Date().toISOString(),
@@ -522,9 +531,16 @@ export async function createLanServer(options = {}) {
   const explicitHost = options.host !== undefined || process.env.HOST !== undefined;
   const host = options.host ?? process.env.HOST ?? '127.0.0.1';
   const port = Number(options.port ?? process.env.PORT ?? 4173);
+  const capabilityTtlMs = options.capabilityTtlMs ?? CAPABILITY_TTL_MS;
+  const disconnectGraceMs = options.disconnectGraceMs ?? DISCONNECT_GRACE_MS;
+  const lobbyTtlMs = options.lobbyTtlMs ?? LOBBY_TTL_MS;
+  const activeTtlMs = options.activeTtlMs ?? ACTIVE_TTL_MS;
+  const completeTtlMs = options.completeTtlMs ?? 10 * 60 * 1000;
+  const tombstoneTtlMs = options.tombstoneTtlMs ?? TOMBSTONE_TTL_MS;
+  const cleanupIntervalMs = options.cleanupIntervalMs ?? 60_000;
   assertBindHost(host, explicitHost);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('PORT must be an integer from 0 to 65535');
-  const store = new RoomStore(path.resolve(options.dataDir ?? path.join(os.homedir(), '.moyu-game', 'lan-rooms')));
+  const store = new RoomStore(path.resolve(options.dataDir ?? path.join(homedir(), '.moyu-game', 'lan-rooms')));
   await store.initialize();
   const limiter = new Map();
   const commandBuckets = new Map();
@@ -584,30 +600,86 @@ export async function createLanServer(options = {}) {
     const player = room.data.players.find((entry) => entry.id === playerId && !entry.removed && !entry.capabilityRevoked);
     if (!player) return;
     const oldTimer = expiryTimerByPlayer.get(playerId);
-    if (oldTimer) clearTimeout(oldTimer);
+    if (oldTimer) {
+      clearTimeout(oldTimer);
+      sessionExpiryTimers.get(room.data.roomId)?.delete(oldTimer);
+    }
     const delay = Math.max(0, Date.parse(player.capabilityExpiresAt) - Date.now());
     const timer = setTimeout(() => {
-      void queueRoom(room, async () => {
-        const current = room.data.players.find((entry) => entry.id === playerId);
-        if (!current || current.removed || current.capabilityRevoked || Date.parse(current.capabilityExpiresAt) > Date.now()) return;
-        const draft = serializableRoom(room.data);
-        const expired = draft.players.find((entry) => entry.id === playerId);
-        if (draft.status === 'lobby') {
-          expired.removed = true;
-          expired.capabilityRevoked = true;
-        } else {
-          expired.online = false;
-          expired.capabilityRevoked = true;
-          expired.disconnectedAt ??= new Date().toISOString();
-          expired.graceDeadlineAt ??= new Date().toISOString();
-        }
-        await commit(room, draft, { action: 'capability_expired', actorId: playerId });
-      }).catch(() => {});
+      expiryTimerByPlayer.delete(playerId);
+      sessionExpiryTimers.get(room.data.roomId)?.delete(timer);
+      void expireCapability(room, playerId).catch(() => {});
     }, delay);
     timer.unref?.();
     expiryTimerByPlayer.set(playerId, timer);
     if (!sessionExpiryTimers.has(room.data.roomId)) sessionExpiryTimers.set(room.data.roomId, new Set());
     sessionExpiryTimers.get(room.data.roomId).add(timer);
+  }
+
+  function scheduleDisconnectExpiry(room, playerId) {
+    const player = room.data.players.find((entry) => entry.id === playerId && !entry.removed);
+    if (!player?.graceDeadlineAt) return;
+    const oldTimer = room.disconnectTimers.get(playerId);
+    if (oldTimer) clearTimeout(oldTimer);
+    const delay = Math.max(0, Date.parse(player.graceDeadlineAt) - Date.now());
+    const timer = setTimeout(() => {
+      room.disconnectTimers.delete(playerId);
+      void queueRoom(room, async () => {
+        const current = room.data.players.find((entry) => entry.id === playerId);
+        if (!current || current.removed || current.online || !current.graceDeadlineAt) return;
+        if (Date.parse(current.graceDeadlineAt) > Date.now()) {
+          scheduleDisconnectExpiry(room, playerId);
+          return;
+        }
+        const draft = serializableRoom(room.data);
+        const expired = draft.players.find((entry) => entry.id === playerId);
+        expired.capabilityRevoked = true;
+        expired.online = false;
+        if (draft.status === 'lobby') expired.removed = true;
+        await commit(room, draft, { action: 'player_grace_expired', actorId: playerId });
+        disconnectPlayer(room, playerId, 'session_expired');
+      }).catch(() => {});
+    }, delay);
+    timer.unref?.();
+    room.disconnectTimers.set(playerId, timer);
+  }
+
+  function disconnectPlayer(room, playerId, reason = 'session_expired') {
+    const socket = room.sockets.get(playerId);
+    if (!socket) return;
+    sendSocket(socket, { type: 'kicked', reason });
+    closeSocket(socket, 1008);
+  }
+
+  function roomExpirationAt(data) {
+    if (data.status === 'lobby') return Date.parse(data.createdAt) + lobbyTtlMs;
+    if (data.status === 'active') return Date.parse(data.lastActivityAt) + activeTtlMs;
+    if (data.status === 'complete') return Date.parse(data.completedAt ?? data.lastActivityAt) + completeTtlMs;
+    return Infinity;
+  }
+
+  function clearRoomTimers(room) {
+    clearTimeout(room.deadlineTimer);
+    for (const timer of room.disconnectTimers.values()) clearTimeout(timer);
+    room.disconnectTimers.clear();
+    for (const player of room.data.players) {
+      const timer = expiryTimerByPlayer.get(player.id);
+      if (timer) clearTimeout(timer);
+      expiryTimerByPlayer.delete(player.id);
+    }
+    for (const socket of preAuth) {
+      if (socket.room === room) {
+        preAuth.delete(socket);
+        closeSocket(socket, 1008);
+      }
+    }
+    const sessionTimers = sessionExpiryTimers.get(room.data.roomId);
+    if (sessionTimers) for (const timer of sessionTimers) clearTimeout(timer);
+    sessionExpiryTimers.delete(room.data.roomId);
+  }
+
+  function closeRoomSockets(room, reason = 'session_expired') {
+    for (const playerId of room.sockets.keys()) disconnectPlayer(room, playerId, reason);
   }
 
   function authenticate(request, room, requestedPlayerId) {
@@ -763,9 +835,14 @@ export async function createLanServer(options = {}) {
     }
   }
 
-  async function applyCommand(room, player, command) {
+  async function applyCommand(room, player, command, socket) {
     if (!isCommandMessage(command) || command.roomId !== room.data.roomId) throw error(400, 'invalid_request');
     ensureReady();
+    const activeSocket = room.sockets.get(player.id);
+    const currentPlayer = room.data.players.find((entry) => entry.id === player.id);
+    if (!socket || activeSocket !== socket || socket.playerId !== player.id || !currentPlayer || currentPlayer.removed || currentPlayer.capabilityRevoked ||
+        Date.now() >= Date.parse(currentPlayer.capabilityExpiresAt)) throw error(401, 'auth_invalid');
+    player = currentPlayer;
     capabilityRateLimit(commandBuckets, player.capabilityHash);
     const idemKey = `${room.data.roomId}/${player.id}/${player.sessionId}/${command.commandId}`;
     const duplicate = room.idempotency.get(idemKey);
@@ -847,14 +924,14 @@ export async function createLanServer(options = {}) {
     } else {
       throw error(400, 'invalid_action');
     }
-    if (action.startsWith('game.') && (draft.status !== 'active' || !draft.game)) throw error(409, 'wrong_phase');
+    if (action.startsWith('game.') && !draft.game) throw error(409, 'wrong_phase');
     const record = await commit(room, draft, { action, actorId: player.id, commandId: command.commandId, idemKey });
     if (action === 'room.close') {
-      for (const socket of room.sockets.values()) {
-        sendSocket(socket, { type: 'kicked', reason: 'room_closed' });
-        closeSocket(socket, 1008);
-      }
-      room.sockets.clear();
+      clearRoomTimers(room);
+      closeRoomSockets(room, 'room_closed');
+    } else if (action === 'room.leave' || action === 'room.kick') {
+      const targetId = action === 'room.leave' ? player.id : payload.playerId;
+      disconnectPlayer(room, targetId, action === 'room.leave' ? 'left_room' : 'kicked');
     }
     return record;
   }
@@ -866,9 +943,10 @@ export async function createLanServer(options = {}) {
     const found = findCapability(message.sessionCapability);
     if (!found || Date.now() >= Date.parse(found.player.capabilityExpiresAt)) { closeSocket(socket); return; }
     const { room, player } = found;
-    if (room.data.status === 'tombstone' || room.paused || room.data.players.find((seat) => seat.id === player.id)?.removed) { closeSocket(socket); return; }
+    if (room.data.status === 'tombstone' || room.data.players.find((seat) => seat.id === player.id)?.removed) { closeSocket(socket, 1008); return; }
+    if (room.paused) { closeSocket(socket, 1013); return; }
     const now = Date.now();
-    if (player.disconnectedAt && (now > Date.parse(player.graceDeadlineAt) || now > Date.parse(player.capabilityExpiresAt))) { closeSocket(socket); return; }
+    if (player.disconnectedAt && (now >= Date.parse(player.graceDeadlineAt) || now >= Date.parse(player.capabilityExpiresAt))) { closeSocket(socket, 1008); return; }
     const activeCount = roomConnections.get(room.data.roomId) ?? 0;
     if (activeCount >= 12) { closeSocket(socket, 1013); return; }
     const old = room.sockets.get(player.id);
@@ -877,6 +955,7 @@ export async function createLanServer(options = {}) {
     room.disconnectTimers.delete(player.id);
     socket.room = room;
     socket.player = player;
+    socket.playerId = player.id;
     const wasOnline = player.online;
     room.sockets.set(player.id, socket);
     roomConnections.set(room.data.roomId, activeCount + (old ? 0 : 1));
@@ -884,7 +963,8 @@ export async function createLanServer(options = {}) {
       await queueRoom(room, async () => {
         const draft = serializableRoom(room.data);
         const seat = draft.players.find((entry) => entry.id === player.id);
-        if (Date.now() >= Date.parse(seat.capabilityExpiresAt) || seat.capabilityRevoked) {
+        if (!seat || seat.removed || seat.capabilityRevoked || Date.now() >= Date.parse(seat.capabilityExpiresAt) ||
+            (seat.graceDeadlineAt && Date.now() >= Date.parse(seat.graceDeadlineAt))) {
           closeSocket(socket);
           room.sockets.delete(player.id);
           throw error(401, 'auth_invalid');
@@ -892,6 +972,8 @@ export async function createLanServer(options = {}) {
         seat.online = true;
         seat.disconnectedAt = null;
         seat.graceDeadlineAt = null;
+        clearTimeout(room.disconnectTimers.get(player.id));
+        room.disconnectTimers.delete(player.id);
         await commit(room, draft, { action: 'room.player_online', actorId: player.id });
       });
     }
@@ -902,7 +984,7 @@ export async function createLanServer(options = {}) {
       if (isBinary) { closeSocket(socket); return; }
       let command;
       try { command = parseMessage(buffer); } catch { sendSocket(socket, { type: 'error', code: 'invalid_json' }); return; }
-      void queueRoom(room, () => applyCommand(room, player, command)).catch((failure) => {
+      void queueRoom(room, () => applyCommand(room, player, command, socket)).catch((failure) => {
         if (failure instanceof HttpError) sendSocket(socket, { type: 'error', code: failure.code, commandId: command?.commandId, snapshot: failure.status === 409 ? roomSnapshot(room) : undefined });
         else sendSocket(socket, { type: 'error', code: commandErrorCode(failure), commandId: command?.commandId });
       });
@@ -937,21 +1019,18 @@ export async function createLanServer(options = {}) {
             const current = roomConnections.get(ws.room.data.roomId) ?? 1;
             roomConnections.set(ws.room.data.roomId, Math.max(0, current - 1));
             const disconnectedAt = new Date().toISOString();
-            const graceDeadlineAt = new Date(Date.now() + DISCONNECT_GRACE_MS).toISOString();
+            const graceDeadlineAt = new Date(Date.now() + disconnectGraceMs).toISOString();
             void queueRoom(ws.room, async () => {
               const draft = serializableRoom(ws.room.data);
               const seat = draft.players.find((entry) => entry.id === ws.player.id);
-              if (!seat || seat.capabilityRevoked || !seat.online || draining) return;
+              if (!seat || seat.removed || seat.capabilityRevoked || !seat.online || draining || ws.room.data.status === 'tombstone') return;
               seat.online = false;
               seat.disconnectedAt = disconnectedAt;
               seat.graceDeadlineAt = graceDeadlineAt;
               await commit(ws.room, draft, { action: 'room.player_offline', actorId: ws.player.id });
+              scheduleDisconnectExpiry(ws.room, ws.player.id);
             }).catch(() => {});
-            const timer = setTimeout(() => {
-              if (!ws.room.sockets.has(ws.player.id)) { ws.player.graceExpired = true; }
-            }, DISCONNECT_GRACE_MS);
-            timer.unref?.();
-            ws.room.disconnectTimers.set(ws.player.id, timer);
+            scheduleDisconnectExpiry(ws.room, ws.player.id);
           }
         });
         ws.on('error', () => {});
@@ -1011,7 +1090,8 @@ export async function createLanServer(options = {}) {
           let roomCode;
           do { roomCode = String(randomInt(100000, 1_000_000)); } while (store.codeIndex.has(roomCode));
           const capability = makeCapability();
-          const player = { id: randomUUID(), name, ready: false, online: true, removed: false, capabilityHash: capabilityDigest(capability), sessionId: randomUUID(), capabilityExpiresAt: new Date(Date.now() + CAPABILITY_TTL_MS).toISOString(), joinedSeq: 1, disconnectedAt: null, graceDeadlineAt: null };
+          const createdAt = new Date();
+          const player = { id: randomUUID(), name, ready: false, online: false, removed: false, capabilityHash: capabilityDigest(capability), sessionId: randomUUID(), capabilityExpiresAt: new Date(createdAt.getTime() + capabilityTtlMs).toISOString(), joinedSeq: 1, disconnectedAt: createdAt.toISOString(), graceDeadlineAt: new Date(createdAt.getTime() + disconnectGraceMs).toISOString() };
           const room = { data: initialRoom({ roomId, roomCode, targetPlayerCount, player, createdAt: new Date().toISOString() }), events: [], logHandle: null, logFilename: 'events.jsonl', paused: false, queue: Promise.resolve(), sockets: new Map(), disconnectTimers: new Map(), deadlineTimer: null, idempotency: new Map() };
           await mkdir(store.roomDirectory(roomId), { recursive: true });
           const log = await store.openLog(roomId);
@@ -1023,6 +1103,8 @@ export async function createLanServer(options = {}) {
           await store.writeSnapshot(room);
           store.rooms.set(roomId, room);
           store.codeIndex.set(roomCode, roomId);
+          scheduleCapabilityExpiry(room, player.id);
+          scheduleDisconnectExpiry(room, player.id);
           sendJson(response, 201, { roomId, roomCode, playerId: player.id, sessionId: player.sessionId, capability, seq: room.data.seq, snapshot: publicRoom(room), wsPath: '/ws' });
           return;
         }
@@ -1051,7 +1133,8 @@ export async function createLanServer(options = {}) {
             throw error(404, 'join_rejected', backoff);
           }
           const capability = makeCapability();
-          const player = { id: randomUUID(), name, ready: false, online: true, removed: false, capabilityHash: capabilityDigest(capability), sessionId: randomUUID(), capabilityExpiresAt: new Date(Date.now() + CAPABILITY_TTL_MS).toISOString(), joinedSeq: room.data.seq + 1, disconnectedAt: null, graceDeadlineAt: null };
+          const joinedAt = new Date();
+          const player = { id: randomUUID(), name, ready: false, online: false, removed: false, capabilityHash: capabilityDigest(capability), sessionId: randomUUID(), capabilityExpiresAt: new Date(joinedAt.getTime() + capabilityTtlMs).toISOString(), joinedSeq: room.data.seq + 1, disconnectedAt: joinedAt.toISOString(), graceDeadlineAt: new Date(joinedAt.getTime() + disconnectGraceMs).toISOString() };
           await queueRoom(room, async () => {
             if (room.data.status !== 'lobby' || room.data.players.filter((entry) => !entry.removed).length >= room.data.targetPlayerCount) {
               throw error(404, 'join_rejected');
@@ -1060,6 +1143,8 @@ export async function createLanServer(options = {}) {
             draft.players.push(player);
             await commit(room, draft, { action: 'room.player_joined', actorId: player.id, commandId: null });
           });
+          scheduleCapabilityExpiry(room, player.id);
+          scheduleDisconnectExpiry(room, player.id);
           failedCodes.delete(failedKey);
           sendJson(response, 201, { roomId: room.data.roomId, playerId: player.id, sessionId: player.sessionId, capability, snapshot: publicRoom(room), wsPath: '/ws' });
           return;
@@ -1097,7 +1182,7 @@ export async function createLanServer(options = {}) {
             if (draft.status === 'active') {
               draftTarget.online = false;
               draftTarget.disconnectedAt = new Date().toISOString();
-              draftTarget.graceDeadlineAt = new Date(Date.now() + DISCONNECT_GRACE_MS).toISOString();
+              draftTarget.graceDeadlineAt = new Date(Date.now() + disconnectGraceMs).toISOString();
             } else {
               draftTarget.removed = true;
             }
@@ -1198,19 +1283,28 @@ export async function createLanServer(options = {}) {
         player.graceDeadlineAt ??= new Date().toISOString();
       }
       await commit(room, draft, { action: 'capability_expired', actorId: playerId });
+      disconnectPlayer(room, playerId, 'capability_expired');
+      const timer = expiryTimerByPlayer.get(playerId);
+      if (timer) clearTimeout(timer);
+      expiryTimerByPlayer.delete(playerId);
+      sessionExpiryTimers.get(room.data.roomId)?.delete(timer);
+      if (draft.status === 'lobby') {
+        const graceTimer = room.disconnectTimers.get(playerId);
+        if (graceTimer) clearTimeout(graceTimer);
+        room.disconnectTimers.delete(playerId);
+      }
     });
   }
 
   async function expireRoom(room) {
     await queueRoom(room, async () => {
       const now = Date.now();
-      const createdAt = Date.parse(room.data.createdAt);
-      const lastActivityAt = Date.parse(room.data.lastActivityAt);
-      const expiration = room.data.status === 'lobby' ? createdAt + LOBBY_TTL_MS
-        : room.data.status === 'complete' ? Date.parse(room.data.completedAt ?? room.data.lastActivityAt) + 10 * 60 * 1000
-        : room.data.status === 'active' ? lastActivityAt + ACTIVE_TTL_MS : Infinity;
+      const expiration = roomExpirationAt(room.data);
       if (room.data.status !== 'tombstone' && now >= expiration) {
-        await store.commitInternal(room, 'room_tombstone', { reason: 'ttl' });
+        const record = await store.commitInternal(room, 'room_tombstone', { reason: 'ttl' });
+        clearRoomTimers(room);
+        broadcastRecord(room, record);
+        closeRoomSockets(room);
         store.codeIndex.delete(room.data.roomCode);
       }
     });
@@ -1220,7 +1314,7 @@ export async function createLanServer(options = {}) {
     const now = Date.now();
     for (const room of store.rooms.values()) {
       if (room.data.status === 'tombstone') {
-        if (now >= Date.parse(room.data.tombstoneAt) + TOMBSTONE_TTL_MS) await cleanupExpiredRooms();
+        if (now >= Date.parse(room.data.tombstoneAt) + tombstoneTtlMs) await cleanupExpiredRooms();
         continue;
       }
       const playerExpirations = room.data.players.filter((player) =>
@@ -1245,10 +1339,11 @@ export async function createLanServer(options = {}) {
     await processExpiredDeadlines();
     for (const room of store.rooms.values()) {
       for (const player of room.data.players) scheduleCapabilityExpiry(room, player.id);
+      for (const player of room.data.players) scheduleDisconnectExpiry(room, player.id);
       scheduleDeadline(room);
     }
     ready = options.ready !== false;
-    cleanupTimer = setInterval(() => { void cleanupExpiredRooms(); }, 60_000);
+    cleanupTimer = setInterval(() => { void cleanupExpiredRooms(); }, cleanupIntervalMs);
     cleanupTimer.unref?.();
     snapshotRetryTimer = setInterval(() => { void retryPausedSnapshots(); }, 5000);
     snapshotRetryTimer.unref?.();
@@ -1257,15 +1352,10 @@ export async function createLanServer(options = {}) {
 
   async function cleanupExpiredRooms() {
     const now = Date.now();
-    for (const room of store.rooms.values()) {
-      const createdAt = Date.parse(room.data.createdAt);
-      const lastActivityAt = Date.parse(room.data.lastActivityAt);
-      const expiration = room.data.status === 'lobby' ? createdAt + LOBBY_TTL_MS : room.data.status === 'complete' ? Date.parse(room.data.completedAt ?? room.data.lastActivityAt) + 10 * 60 * 1000 : room.data.status === 'active' ? lastActivityAt + ACTIVE_TTL_MS : Infinity;
-      if (room.data.status !== 'tombstone' && now >= expiration) {
-        await queueRoom(room, () => store.commitInternal(room, 'room_tombstone', { reason: 'ttl' }));
-        room.data.status = 'tombstone';
-        room.data.tombstoneAt = new Date(now).toISOString();
-      } else if (room.data.status === 'tombstone' && now >= Date.parse(room.data.tombstoneAt) + TOMBSTONE_TTL_MS) {
+    for (const room of [...store.rooms.values()]) {
+      const expiration = roomExpirationAt(room.data);
+      await expireRoom(room);
+      if (room.data.status === 'tombstone' && now >= Date.parse(room.data.tombstoneAt) + tombstoneTtlMs) {
         await room.logHandle?.close();
         room.logHandle = null;
         const directory = store.roomDirectory(room.data.roomId);
@@ -1303,6 +1393,12 @@ export async function createLanServer(options = {}) {
       clearTimeout(room.deadlineTimer);
       for (const timer of room.disconnectTimers.values()) clearTimeout(timer);
     }
+    for (const timer of expiryTimerByPlayer.values()) clearTimeout(timer);
+    expiryTimerByPlayer.clear();
+    for (const timers of sessionExpiryTimers.values()) for (const timer of timers) clearTimeout(timer);
+    sessionExpiryTimers.clear();
+    for (const socket of preAuth) closeSocket(socket, 1001);
+    preAuth.clear();
     for (const room of store.rooms.values()) {
       if (room.data.status === 'tombstone' || room.paused) continue;
       const remainingMs = room.data.phaseDeadlineAt ? Math.max(0, Date.parse(room.data.phaseDeadlineAt) - Date.now()) : null;

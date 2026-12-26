@@ -288,3 +288,59 @@ test('LAN game follows public events, hides other private projections, and keeps
   assert.equal(socket.sent.at(-1).action, 'game.proposeTeam');
   assert.deepEqual(socket.sent.at(-1).payload.teamPlayerIds, ['my-id', 'other-id-1']);
 });
+
+test('LAN complete state keeps public role recap while non-current players cannot select or vote', async () => {
+  MockWebSocket.instances.length = 0;
+  const app = createTestApp();
+  const context = await loadMainForTest(app);
+  const players = Array.from({ length: 5 }, (_, index) => ({ id: 'player-' + index, name: 'Player ' + index }));
+  const lobby = {
+    roomId: 'complete-room-id', roomCode: '112233', gameId: 'avalon', gameVersion: 1,
+    targetPlayerCount: 5, status: 'lobby', hostPlayerId: players[0].id, seq: 1, stateVersion: 1,
+    players: players.map((player) => ({ ...player, ready: true, online: true })), game: null,
+  };
+  context.testApi.startLanSession({ roomId: lobby.roomId, roomCode: lobby.roomCode, playerId: players[0].id, seq: 1, snapshot: lobby }, 'r'.repeat(43), true);
+  const socket = MockWebSocket.instances.at(-1);
+  socket.emit('open');
+  socket.emit('message', { data: JSON.stringify({ type: 'welcome', roomId: lobby.roomId, playerId: players[0].id, seq: 1 }) });
+  const activeGame = { phase: 'team-selection', players, quest: 1, questResults: [], leaderId: players[1].id, team: [], currentPlayerId: players[1].id, teamVotesRemaining: 0, missionVotesRemaining: 0, consecutiveRejections: 0, lastOutcome: null, winner: null, assassinTarget: null };
+  socket.emit('message', { data: JSON.stringify({ type: 'event', roomId: lobby.roomId, seq: 2, publicState: { ...lobby, status: 'active', seq: 2, stateVersion: 2, game: activeGame } }) });
+  const beforeSelection = context.testState.lan.seq;
+  click(app, 'toggle-player', { playerId: players[0].id });
+  assert.equal(context.testState.selectedTeam.size, 0);
+  assert.equal(context.testState.lan.seq, beforeSelection);
+  assert.equal(socket.sent.some((message) => message.action === 'game.proposeTeam'), false);
+
+  const completeGame = { ...activeGame, phase: 'complete', currentPlayerId: null, winner: 'good', questResults: [{ quest: 1, success: true }, { quest: 2, success: true }, { quest: 3, success: true }], roles: { [players[0].id]: 'merlin', [players[1].id]: 'loyal', [players[2].id]: 'loyal', [players[3].id]: 'assassin', [players[4].id]: 'minion' } };
+  socket.emit('message', { data: JSON.stringify({ type: 'event', roomId: lobby.roomId, seq: 3, publicState: { ...lobby, status: 'complete', seq: 3, stateVersion: 3, game: completeGame } }) });
+  assert.match(app.innerHTML, /THE GAME IS OVER/);
+  assert.match(app.innerHTML, /梅林/);
+  assert.match(app.innerHTML, /忠臣/);
+  assert.match(app.innerHTML, /刺客/);
+  assert.match(app.innerHTML, /爪牙/);
+  assert.equal(context.testState.lan.publicGame.roles[players[0].id], 'merlin');
+});
+
+test('LAN session handles storage denial and expired credentials without retry loops', async () => {
+  MockWebSocket.instances.length = 0;
+  const app = createTestApp();
+  const context = await loadMainForTest(app);
+  context.sessionStorage = {
+    setItem() { throw new Error('storage denied'); },
+    getItem() { return null; },
+    removeItem() {},
+  };
+  const room = {
+    roomId: 'expired-room-id', roomCode: '445566', gameId: 'avalon', gameVersion: 1,
+    targetPlayerCount: 5, status: 'lobby', hostPlayerId: 'host-id', seq: 1, stateVersion: 1,
+    players: [{ id: 'host-id', name: 'Host', ready: false, online: true }], game: null,
+  };
+  context.testApi.startLanSession({ roomId: room.roomId, roomCode: room.roomCode, playerId: 'host-id', seq: 1, snapshot: room }, 's'.repeat(43), true);
+  assert.equal(context.testState.lan.sessionSaved, false);
+  assert.match(app.innerHTML, /未允许保存会话/);
+  const socket = MockWebSocket.instances.at(-1);
+  socket.emit('message', { data: JSON.stringify({ type: 'error', code: 'auth_invalid' }) });
+  assert.equal(context.testState.lan, null);
+  assert.equal(context.testState.screen, 'lan-closed');
+  assert.match(app.innerHTML, /会话已失效或过期/);
+});
