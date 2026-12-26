@@ -7,9 +7,12 @@
     "node": ">=20"
   },
   "scripts": {
-    "dev": "node scripts/build.mjs && node scripts/dev-server.mjs",
+    "dev": "node scripts/build.mjs && node server/index.js",
     "build": "node scripts/build.mjs",
     "test": "node --test",
-    "check": "node --check src/main.js && node --check src/games/avalon/engine.js && node --check src/catalog.js && node --check src/game-registry.js && node --check scripts/build.mjs && node --check scripts/dev-server.mjs"
+    "check": "node --check src/main.js && node --check src/games/avalon/engine.js && node --check src/catalog.js && node --check src/game-registry.js && node --check scripts/build.mjs && node --check scripts/dev-server.mjs && node --check server/index.js && node --check server/lan-server.js && node --check server/protocol.js"
+  },
+  "dependencies": {
+    "ws": "8.23.4"
   }
 }

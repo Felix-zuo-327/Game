@@ -6,6 +6,32 @@ import { groupGamesByCategory } from '../src/catalog.js';
 import { createRegisteredGame, getGameAdapter, listGameEntries } from '../src/game-registry.js';
 import { createGame, getMissionSizes } from '../src/games/avalon/engine.js';
 
+class MockWebSocket {
+  static OPEN = 1;
+  static instances = [];
+
+  constructor(url) {
+    this.url = url;
+    this.readyState = MockWebSocket.OPEN;
+    this.listeners = new Map();
+    this.sent = [];
+    MockWebSocket.instances.push(this);
+  }
+
+  addEventListener(name, callback) {
+    const listeners = this.listeners.get(name) ?? [];
+    listeners.push(callback);
+    this.listeners.set(name, listeners);
+  }
+
+  emit(name, event = {}) {
+    for (const callback of this.listeners.get(name) ?? []) callback(event);
+  }
+
+  send(message) { this.sent.push(JSON.parse(message)); }
+  close() { this.readyState = 3; this.emit('close'); }
+}
+
 function createTestApp() {
   return {
     innerHTML: '',
@@ -18,10 +44,14 @@ function createTestApp() {
 
 async function loadMainForTest(app) {
   const source = await readFile(new URL('../src/main.js', import.meta.url), 'utf8');
+  const formValues = new Map();
+  const storageValues = new Map();
+  const fetchState = { calls: [], response: null };
   const runnable = source
     .replace("import { groupGamesByCategory } from './catalog.js';", '')
     .replace("import { createRegisteredGame, getGameAdapter, listGameEntries } from './game-registry.js';", '')
-    .replace(/\nrender\(\);\s*$/, '\nglobalThis.testState = state;\nrender();');
+    .replace("import { getMissionSizes } from './games/avalon/engine.js';", '')
+    .replace(/\nrender\(\);\s*void restoreLanSession\(\);\s*$/, '\nglobalThis.testState = state;\nglobalThis.testApi = { startLanSession, handleLanMessage, runAction, sendLanCommand };\nrender();');
   const context = vm.createContext({
     document: { querySelector(selector) { return selector === '#app' ? app : null; } },
     window: { scrollTo() {} },
@@ -30,14 +60,32 @@ async function loadMainForTest(app) {
     createRegisteredGame,
     getGameAdapter,
     listGameEntries,
+    WebSocket: MockWebSocket,
+    URL,
+    location: { origin: 'http://192.168.1.8:4173' },
+    sessionStorage: {
+      setItem(key, value) { storageValues.set(key, value); },
+      getItem(key) { return storageValues.get(key) ?? null; },
+      removeItem(key) { storageValues.delete(key); },
+    },
+    fetch: async (...args) => {
+      fetchState.calls.push(args);
+      return fetchState.response ?? { ok: true, status: 200, async json() { return {}; } };
+    },
+    setTimeout() { return 1; },
+    clearTimeout() {},
     FormData: class FormValues {
       get(key) {
+        if (formValues.has(key)) return formValues.get(key);
         if (key === 'count') return '5';
         if (key.startsWith('player-')) return 'Player ' + (Number(key.slice(7)) + 1);
         return null;
       }
     },
   });
+  context.formValues = formValues;
+  context.storageValues = storageValues;
+  context.fetchState = fetchState;
   vm.runInContext(runnable, context);
   return context;
 }
@@ -113,4 +161,130 @@ test('active table exit asks for confirmation and cancellation preserves the cur
   assert.equal(context.testState.screen, 'home');
   assert.equal(context.testState.game, null);
   assert.match(app.innerHTML, /今天玩点/);
+});
+
+test('LAN create and join use returned player IDs and send lobby commands over WebSocket', async () => {
+  MockWebSocket.instances.length = 0;
+  const app = createTestApp();
+  const context = await loadMainForTest(app);
+  const room = {
+    roomId: 'server-room-id', roomCode: '123456', gameId: 'avalon', gameVersion: 1,
+    targetPlayerCount: 2, status: 'lobby', hostPlayerId: 'host-id', seq: 1, stateVersion: 1,
+    players: [{ id: 'host-id', name: 'Same Name', ready: false, online: true }], game: null,
+  };
+  context.testApi.startLanSession({ roomId: room.roomId, roomCode: room.roomCode, playerId: 'host-id', seq: room.seq, snapshot: room }, 'x'.repeat(43), true);
+  const socket = MockWebSocket.instances.at(-1);
+  socket.emit('open');
+  assert.equal(socket.sent[0].type, 'hello');
+  socket.emit('message', { data: JSON.stringify({ type: 'welcome', roomId: room.roomId, playerId: 'host-id', seq: 1 }) });
+  socket.emit('message', { data: JSON.stringify({ type: 'snapshot', seq: 1, publicState: room, privateProjection: { playerId: 'host-id', role: null } }) });
+  assert.equal(context.testState.lan.playerId, 'host-id');
+  assert.match(app.innerHTML, /123456/);
+  assert.ok([...context.storageValues.values()].some((value) => value.includes('x'.repeat(43))));
+  click(app, 'lan-ready', { ready: 'true' });
+  assert.equal(socket.sent.at(-1).action, 'room.ready');
+  assert.deepEqual(socket.sent.at(-1).payload, { ready: true });
+  click(app, 'lan-start');
+  assert.equal(socket.sent.at(-1).action, 'room.start');
+
+  const submitApp = createTestApp();
+  const submitContext = await loadMainForTest(submitApp);
+  click(submitApp, 'open-lan-create');
+  submitContext.formValues.set('displayName', '同名玩家');
+  submitContext.formValues.set('playerCount', '5');
+  submitContext.fetchState.response = { ok: true, status: 201, async json() { return { roomId: room.roomId, roomCode: room.roomCode, playerId: 'server-host-id', capability: 'a'.repeat(43), seq: 1, snapshot: room, wsPath: '/ws' }; } };
+  submitApp.listeners.get('submit')({ target: { id: 'lan-form' }, preventDefault() {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(submitContext.fetchState.calls[0][0], '/api/rooms');
+  assert.deepEqual(JSON.parse(submitContext.fetchState.calls[0][1].body), { gameId: 'avalon', playerCount: 5, displayName: '同名玩家' });
+  assert.equal(submitContext.testState.lan.playerId, 'server-host-id');
+
+  const joinApp = createTestApp();
+  const joinContext = await loadMainForTest(joinApp);
+  const joinedRoom = { ...room, players: [...room.players, { id: 'joined-player-id', name: 'Same Name', ready: false, online: true }] };
+  joinContext.testApi.startLanSession({ roomId: room.roomId, roomCode: room.roomCode, playerId: 'joined-player-id', seq: 2, snapshot: joinedRoom }, 'y'.repeat(43), false);
+  assert.equal(joinContext.testState.lan.playerId, 'joined-player-id');
+  assert.equal(joinContext.testState.lan.isHost, false);
+  const joinSocket = MockWebSocket.instances.at(-1);
+  joinSocket.emit('open');
+  joinSocket.emit('message', { data: JSON.stringify({ type: 'welcome', roomId: room.roomId, playerId: 'joined-player-id', seq: 2 }) });
+  joinSocket.emit('message', { data: JSON.stringify({ type: 'snapshot', seq: 2, publicState: joinedRoom, privateProjection: { playerId: 'joined-player-id', role: null } }) });
+  click(joinApp, 'lan-ready', { ready: 'true' });
+  assert.equal(joinSocket.sent.at(-1).action, 'room.ready');
+
+  const joinFormApp = createTestApp();
+  const joinFormContext = await loadMainForTest(joinFormApp);
+  click(joinFormApp, 'open-lan-join');
+  joinFormContext.formValues.set('displayName', '同名玩家');
+  joinFormContext.formValues.set('roomCode', '123456');
+  joinFormContext.fetchState.response = { ok: true, status: 201, async json() { return { roomId: room.roomId, playerId: 'server-join-id', capability: 'b'.repeat(43), seq: 2, snapshot: joinedRoom, wsPath: '/ws' }; } };
+  joinFormApp.listeners.get('submit')({ target: { id: 'lan-form' }, preventDefault() {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(joinFormContext.fetchState.calls[0][0], '/api/rooms/join');
+  assert.deepEqual(JSON.parse(joinFormContext.fetchState.calls[0][1].body), { roomCode: '123456', displayName: '同名玩家' });
+  assert.equal(joinFormContext.testState.lan.playerId, 'server-join-id');
+});
+
+test('LAN host closes a lobby room only after acknowledgement and clears its stored capability', async () => {
+  MockWebSocket.instances.length = 0;
+  const app = createTestApp();
+  const context = await loadMainForTest(app);
+  const room = {
+    roomId: 'close-room-id', roomCode: '123456', gameId: 'avalon', targetPlayerCount: 5,
+    status: 'lobby', hostPlayerId: 'host-id', seq: 1, stateVersion: 1,
+    players: [{ id: 'host-id', name: 'Host', ready: false, online: true }], game: null,
+  };
+  context.testApi.startLanSession({ roomId: room.roomId, roomCode: room.roomCode, playerId: 'host-id', seq: 1, snapshot: room }, 'q'.repeat(43), true);
+  const socket = MockWebSocket.instances.at(-1);
+  socket.emit('open');
+  socket.emit('message', { data: JSON.stringify({ type: 'welcome', roomId: room.roomId, playerId: 'host-id', seq: 1 }) });
+  socket.emit('message', { data: JSON.stringify({ type: 'snapshot', seq: 1, publicState: room, privateProjection: { playerId: 'host-id', role: null } }) });
+  click(app, 'request-exit');
+  assert.match(app.innerHTML, /退出会关闭整个房间/);
+  click(app, 'confirm-exit');
+  const command = socket.sent.at(-1);
+  assert.equal(command.action, 'room.close');
+  assert.ok([...context.storageValues.values()].some((value) => value.includes('q'.repeat(43))));
+  socket.emit('message', { data: JSON.stringify({ type: 'ack', commandId: command.commandId, ok: true }) });
+  assert.equal(context.testState.lan, null);
+  assert.equal(context.testState.screen, 'lan-closed');
+  assert.match(app.innerHTML, /这个房间已/);
+  assert.equal(context.storageValues.size, 0);
+});
+
+test('LAN game follows public events, hides other private projections, and keeps authority in server commands', async () => {
+  MockWebSocket.instances.length = 0;
+  const app = createTestApp();
+  const context = await loadMainForTest(app);
+  const players = Array.from({ length: 5 }, (_, index) => ({ id: index === 0 ? 'my-id' : 'other-id-' + index, name: index === 0 ? 'Me' : 'Other ' + index }));
+  const room = {
+    roomId: 'game-room-id', roomCode: '654321', gameId: 'avalon', gameVersion: 1,
+    targetPlayerCount: 5, status: 'lobby', hostPlayerId: 'my-id', seq: 1, stateVersion: 1,
+    players: players.map((player) => ({ ...player, ready: true, online: true })), game: null,
+  };
+  context.testApi.startLanSession({ roomId: room.roomId, roomCode: room.roomCode, playerId: 'my-id', seq: 1, snapshot: room }, 'z'.repeat(43), true);
+  const socket = MockWebSocket.instances.at(-1);
+  socket.emit('open');
+  socket.emit('message', { data: JSON.stringify({ type: 'welcome', roomId: room.roomId, playerId: 'my-id', seq: 1 }) });
+  const game = { phase: 'reveal', players, quest: 1, questResults: [], leaderId: 'my-id', team: [], currentPlayerId: 'my-id', teamVotesRemaining: 0, missionVotesRemaining: 0, consecutiveRejections: 0, lastOutcome: null, winner: null, assassinTarget: null };
+  const activeRoom = { ...room, status: 'active', seq: 2, game };
+  socket.emit('message', { data: JSON.stringify({ type: 'event', roomId: room.roomId, seq: 2, publicState: activeRoom }) });
+  assert.match(app.innerHTML, /YOUR PRIVATE ROLE/);
+  socket.emit('message', { data: JSON.stringify({ type: 'private_projection', seq: 2, projection: { playerId: 'other-id', role: { name: '刺客', information: 'secret' } } }) });
+  assert.equal(context.testState.lan.privateProjection, null);
+  assert.doesNotMatch(app.innerHTML, /刺客|secret/);
+  socket.emit('message', { data: JSON.stringify({ type: 'private_projection', seq: 2, projection: { playerId: 'my-id', role: { name: '梅林', side: 'good', label: '亚瑟阵营', information: '私有线索' } } }) });
+  click(app, 'reveal-role');
+  assert.match(app.innerHTML, /梅林/);
+  click(app, 'acknowledge-role');
+  assert.equal(socket.sent.at(-1).action, 'game.acknowledgeRole');
+  assert.equal(context.testState.game, null);
+  assert.equal(context.testState.adapter, null);
+  const selection = { ...game, phase: 'team-selection', currentPlayerId: 'my-id' };
+  socket.emit('message', { data: JSON.stringify({ type: 'event', roomId: room.roomId, seq: 3, publicState: { ...activeRoom, seq: 3, game: selection } }) });
+  click(app, 'toggle-player', { playerId: 'my-id' });
+  click(app, 'toggle-player', { playerId: 'other-id-1' });
+  click(app, 'propose-team');
+  assert.equal(socket.sent.at(-1).action, 'game.proposeTeam');
+  assert.deepEqual(socket.sent.at(-1).payload.teamPlayerIds, ['my-id', 'other-id-1']);
 });
